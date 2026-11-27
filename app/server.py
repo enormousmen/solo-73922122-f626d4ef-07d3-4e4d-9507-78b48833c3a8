@@ -6,18 +6,27 @@ unexpired on *one* segment.  Two printers using the same instance name
 therefore produce two parallel chains, and a half-finished chain (for
 example while an SRV target change is in flight) is simply withheld.
 
+One query is answered from exactly one :class:`~app.store.StoreView`: a
+point-in-time snapshot taken before any answer records are built.  Thus an
+announcement datagram that is committed while the query is being processed
+is either fully visible or not visible at all - the enumerated instances,
+the chains and the TTLs in a single reply all come from the same instant,
+and an address migration cannot leak a stale address from the old host.
+
 Every answer record gets the same TTL: the shortest remaining lifetime
-of the records the answer depends on, rounded down to whole seconds.
+of the records the answer depends on, at the view's timestamp, rounded
+down to whole seconds.
+
+The store lock is not held while RRs are built or encoded, so a slow
+DNS encoding step never delays new announcements from being stored.
 """
 
 from __future__ import annotations
 
-import time
-
 from dnslib import A, DNSRecord, QTYPE, RCODE, RR, PTR, SRV, TXT
 from dnslib.server import BaseResolver, DNSServer
 
-from .store import SERVICE_NAME, RecordStore, norm
+from .store import SERVICE_NAME, RecordStore, StoreView, norm
 
 
 def _ptr_rr(owner: str, target: str, ttl: int) -> RR:
@@ -55,48 +64,51 @@ class GatewayResolver(BaseResolver):
             return reply
         qname = norm(str(question.qname))
         qtype = QTYPE[question.qtype]
-        now = time.monotonic()
+
+        # Single snapshot for the whole answer.  Everything below reads
+        # only from ``view``; the store lock has already been released.
+        view = self.store.view()
 
         if qtype == "PTR":
-            self._answer_ptr(reply, qname, now)
+            self._answer_ptr(reply, view, qname)
         elif qtype == "SRV":
-            self._answer_srv(reply, qname, now)
+            self._answer_srv(reply, view, qname)
         elif qtype == "TXT":
-            self._answer_txt(reply, qname, now)
+            self._answer_txt(reply, view, qname)
         elif qtype == "A":
-            self._answer_a(reply, qname, now)
+            self._answer_a(reply, view, qname)
         elif qtype == "ANY":
             # ANY returns every record type the name is known for, still
             # restricted to complete chains.
-            self._answer_ptr(reply, qname, now)
-            self._answer_srv(reply, qname, now)
-            self._answer_txt(reply, qname, now)
-            self._answer_a(reply, qname, now)
+            self._answer_ptr(reply, view, qname)
+            self._answer_srv(reply, view, qname)
+            self._answer_txt(reply, view, qname)
+            self._answer_a(reply, view, qname)
         else:
             # AAAA and everything unsupported: empty NOERROR for known
             # names, NXDOMAIN for names nobody ever announced.
-            if not self.store.name_known(qname):
+            if not view.name_known(qname):
                 reply.header.rcode = RCODE.NXDOMAIN
             return reply
 
         if not reply.rr:
-            if not self.store.name_known(qname):
+            if not view.name_known(qname):
                 reply.header.rcode = RCODE.NXDOMAIN
             # Known but incomplete -> NOERROR with an empty answer section.
         return reply
 
     # ------------------------------------------------------------------ #
-    def _answer_ptr(self, reply: DNSRecord, qname: str, now: float) -> None:
+    def _answer_ptr(self, reply: DNSRecord, view: StoreView, qname: str) -> None:
         if qname != norm(SERVICE_NAME):
             return
         seen: set[str] = set()
         for segment in self.segments:
-            for ptr_rec in self.store.ptr_instances(segment):
+            for ptr_rec in view.ptr_instances(segment):
                 instance = norm(ptr_rec.rdata)
-                chain = self.store.instance_chain(segment, instance)
+                chain = view.instance_chain(segment, instance)
                 if chain is None:
                     continue  # incomplete or expired chain on this segment
-                ttl = self.store.min_ttl(chain, now)
+                ttl = view.min_ttl(chain)
                 key = f"{segment}/{instance}"
                 if key in seen:
                     continue
@@ -104,12 +116,12 @@ class GatewayResolver(BaseResolver):
                 reply.add_answer(_ptr_rr(SERVICE_NAME, instance, ttl))
                 self._add_chain_additionals(reply, chain, ttl)
 
-    def _answer_srv(self, reply: DNSRecord, qname: str, now: float) -> None:
+    def _answer_srv(self, reply: DNSRecord, view: StoreView, qname: str) -> None:
         for segment in self.segments:
-            chain = self.store.instance_chain(segment, qname)
+            chain = view.instance_chain(segment, qname)
             if chain is None:
                 continue
-            ttl = self.store.min_ttl(chain, now)
+            ttl = view.min_ttl(chain)
             reply.add_answer(_srv_rr(qname, chain["srv"].rdata, ttl))
             # TXT/A accompany SRV so a client can resolve in one round trip.
             reply.add_answer(_txt_rr(qname, chain["txt"].rdata, ttl))
@@ -117,19 +129,19 @@ class GatewayResolver(BaseResolver):
                 _a_rr(chain["srv"].rdata["target"], chain["a"].rdata, ttl)
             )
 
-    def _answer_txt(self, reply: DNSRecord, qname: str, now: float) -> None:
+    def _answer_txt(self, reply: DNSRecord, view: StoreView, qname: str) -> None:
         for segment in self.segments:
-            chain = self.store.instance_chain(segment, qname)
+            chain = view.instance_chain(segment, qname)
             if chain is None:
                 continue
-            ttl = self.store.min_ttl(chain, now)
+            ttl = view.min_ttl(chain)
             reply.add_answer(_txt_rr(qname, chain["txt"].rdata, ttl))
 
-    def _answer_a(self, reply: DNSRecord, qname: str, now: float) -> None:
+    def _answer_a(self, reply: DNSRecord, view: StoreView, qname: str) -> None:
         seen_ips: set[str] = set()
         for segment in self.segments:
-            for chain in self.store.ready_chains_for_host(segment, qname):
-                ttl = self.store.min_ttl(chain, now)
+            for chain in view.ready_chains_for_host(segment, qname):
+                ttl = view.min_ttl(chain)
                 ip = chain["a"].rdata
                 if ip in seen_ips:
                     continue

@@ -130,6 +130,7 @@ for (const seg of SEGMENTS) {
     <div class="btns">
       <button class="danger" onclick="changeTarget('${seg}')">1) 只发新 SRV（新 A 未到 → 实例撤下）</button>
       <button class="primary" onclick="sendNewA('${seg}')">2) 补发新主机 A（收齐 → 恢复）</button>
+      <button onclick="sendMigrationRace('${seg}')">单包换址（旧 A + 新 SRV，竞态样本）</button>
     </div>`;
   document.getElementById('printerCards').appendChild(card);
 }
@@ -190,6 +191,17 @@ async function sendNewA(seg) {
   try {
     await post('/api/announce', {segment:seg, records:[{rtype:'A', name:c.newHost, ttl:c.ttl, ip:c.newIp}]});
     toast(`${seg} 新主机 A 已送达，记录链重新齐全`); refresh();
+  } catch(e) { toast(e.message, true); }
+}
+// 竞态样本：一个 UDP 包里先放“旧主机的 A”，再放“指向新主机的 SRV”。
+// 旧实现在两条记录之间可能被查询插队，答出旧地址；修复后整包原子生效。
+async function sendMigrationRace(seg) {
+  const c = cfg(seg);
+  try {
+    await post('/api/announce', {segment:seg, records:[
+      {rtype:'A', name:c.host, ttl:c.ttl, ip:c.ip},
+      {rtype:'SRV', name:c.instance, ttl:c.ttl, srv:{priority:0,weight:0,port:c.port,target:c.newHost}}]});
+    toast(`${seg} 已单包发送“旧 A + 新 SRV”：整包原子生效，实例应整体撤下而不是短暂答出旧地址`); refresh();
   } catch(e) { toast(e.message, true); }
 }
 async function doReset() {

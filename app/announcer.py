@@ -120,22 +120,34 @@ class AnnouncerListener:
                 self.parse_errors += 1
                 self.last_error = "datagram without answer records"
             return
+
+        # Decode the whole datagram first, then commit all of its records
+        # in one atomic batch.  A query answered between two records of the
+        # same packet must not see a half-applied announcement (e.g. the
+        # refreshed A of the old host next to an SRV still pointing at it).
         now = time.monotonic()
-        stored = 0
+        batch: list[tuple[str, str, object, int]] = []
+        errors: list[str] = []
         for rr in message.rr:
             try:
                 rtype, name, rdata = _decode_rr(rr)
             except ValueError as exc:
-                with self.stats_lock:
-                    self.parse_errors += 1
-                    self.last_error = str(exc)
+                errors.append(str(exc))
                 continue
-            self.store.upsert(
-                self.segment, rtype, name, rdata, int(rr.ttl), now=now
-            )
-            stored += 1
+            batch.append((rtype, name, rdata, int(rr.ttl)))
+        if batch:
+            try:
+                stored = self.store.apply_batch(self.segment, batch, now=now)
+            except ValueError as exc:  # pragma: no cover - decode guards this
+                errors.append(str(exc))
+                stored = 0
+        else:
+            stored = 0
         with self.stats_lock:
             self.records_received += stored
+            if errors:
+                self.parse_errors += len(errors)
+                self.last_error = errors[-1]
 
     # ------------------------------------------------------------------ #
     # Helpers used both by tests and by the web "send announcement" path.
