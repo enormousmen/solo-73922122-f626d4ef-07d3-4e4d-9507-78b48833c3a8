@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IPP 打印机 DNS-SD 发现网关</title>
+<style>
+  :root { --line:#d0d7de; --bg:#f6f8fa; --blue:#0969da; --red:#cf222e; --green:#1a7f37; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.5 -apple-system,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif; color:#1f2328; }
+  header { background:#0d1117; color:#fff; padding:14px 22px; }
+  header h1 { margin:0; font-size:18px; }
+  header p { margin:4px 0 0; color:#9da7b3; font-size:13px; }
+  main { display:grid; grid-template-columns: 1fr 1fr; gap:16px; padding:16px 22px; max-width:1500px; margin:auto; }
+  .card { border:1px solid var(--line); border-radius:8px; padding:14px; background:#fff; }
+  .card h2 { margin:0 0 10px; font-size:15px; display:flex; justify-content:space-between; align-items:center; }
+  .card h2 small { font-weight:400; color:#656d76; }
+  .span2 { grid-column: 1 / -1; }
+  label { display:block; font-size:12px; color:#57606a; margin:8px 0 2px; }
+  input, select { width:100%; padding:6px 8px; border:1px solid var(--line); border-radius:6px; font:inherit; }
+  .row { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  .btns { display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; }
+  button { border:1px solid var(--line); background:var(--bg); border-radius:6px; padding:6px 10px; cursor:pointer; font:inherit; }
+  button:hover { background:#eaeef2; }
+  button.primary { background:var(--blue); color:#fff; border-color:var(--blue); }
+  button.danger { color:var(--red); border-color:#ffabaf; }
+  button:disabled { opacity:.5; cursor:wait; }
+  table { width:100%; border-collapse:collapse; font-size:12.5px; }
+  th, td { border-bottom:1px solid var(--line); padding:5px 6px; text-align:left; vertical-align:top; word-break:break-all; }
+  th { color:#57606a; font-weight:600; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; }
+  .ok { background:#dafbe1; color:var(--green); }
+  .bad { background:#ffebe9; color:var(--red); }
+  .muted { color:#656d76; }
+  pre { background:#0d1117; color:#d3d7de; padding:10px; border-radius:6px; overflow:auto; max-height:340px; font-size:12px; margin:8px 0 0; }
+  .ttl-low { color:var(--red); font-weight:600; }
+  .segA { border-top:3px solid var(--blue); }
+  .segB { border-top:3px solid #8250df; }
+  .toast { position:fixed; right:18px; bottom:18px; background:#1f2328; color:#fff; padding:8px 14px; border-radius:6px; opacity:0; transition:opacity .2s; max-width:60%; }
+  .toast.show { opacity:.95; }
+  .toast.err { background:var(--red); }
+</style>
+</head>
+<body>
+<header>
+  <h1>IPP 打印机 DNS-SD 发现网关</h1>
+  <p>DNS 入口 <code id="dnsAddr"></code> · 两个 UDP 公告端口分别模拟网段 netA / netB · 所有查询均为真实 UDP 往返</p>
+</header>
+<main>
+  <div id="printerCards" style="display:contents"></div>
+
+  <div class="card span2">
+    <h2>发起 DNS 查询 <small>直接向网关 UDP 端口发请求，展示真实应答报文</small></h2>
+    <div class="row">
+      <div>
+        <label>查询名 QNAME</label>
+        <input id="qname" value="_ipp._tcp.local">
+      </div>
+      <div>
+        <label>类型 QTYPE</label>
+        <select id="qtype">
+          <option>PTR</option><option>SRV</option><option>TXT</option>
+          <option>A</option><option>AAAA</option><option>ANY</option>
+        </select>
+      </div>
+    </div>
+    <div class="btns">
+      <button class="primary" onclick="doQuery()">发送查询</button>
+      <button onclick="presetQuery('_ipp._tcp.local','PTR')">服务枚举 PTR</button>
+      <button onclick="presetQueryInstance('SRV')">实例 SRV（netA）</button>
+      <button onclick="presetQueryInstance('TXT')">实例 TXT（netA）</button>
+      <button onclick="presetQueryHost('A')">主机 A（netA）</button>
+    </div>
+    <div id="queryResult" class="muted" style="margin-top:8px">尚未查询。</div>
+  </div>
+
+  <div class="card span2">
+    <h2>网关记录库实时状态 <small>每 2 秒刷新；TTL 为剩余秒数，到期自动撤下</small>
+      <button class="danger" onclick="doReset()">清空全部记录</button>
+    </h2>
+    <div id="stateView" class="muted">加载中…</div>
+  </div>
+</main>
+<div class="toast" id="toast"></div>
+
+<script>
+const SEGMENTS = {{ segments|tojson }};
+const DNS_HOST = {{ dns_host|tojson }};
+const DNS_PORT = {{ dns_port|tojson }};
+document.getElementById('dnsAddr').textContent = `${DNS_HOST}:${DNS_PORT}/udp`;
+
+const DEFAULTS = {
+  netA: {instance:'Floor3-IPP-printer-netA._ipp._tcp.local', host:'printer-neta.local', ip:'10.10.1.21',
+         txt:['txtvers=1','rp=ipp/print','ty=Floor 3 IPP Printer (netA)','pdl=application/pdf','qtotal=1']},
+  netB: {instance:'Floor3-IPP-printer-netB._ipp._tcp.local', host:'printer-netb.local', ip:'10.10.2.21',
+         txt:['txtvers=1','rp=ipp/print','ty=Floor 3 IPP Printer (netB)','pdl=application/pdf','qtotal=1']},
+};
+
+// ---------------- Printer cards ----------------
+for (const seg of SEGMENTS) {
+  const d = DEFAULTS[seg];
+  const card = el('div', {class:`card seg${seg.slice(-1)}`});
+  card.innerHTML = `
+    <h2>模拟打印机 · 网段 ${seg} <small class="muted" id="bind-${seg}"></small></h2>
+    <label>实例名（可改；两网段改成完全相同也能同时被发现）</label>
+    <input id="instance-${seg}" value="${d.instance}">
+    <div class="row">
+      <div><label>SRV 主机名</label><input id="host-${seg}" value="${d.host}"></div>
+      <div><label>A 记录 IPv4</label><input id="ip-${seg}" value="${d.ip}"></div>
+    </div>
+    <div class="row">
+      <div><label>IPP 端口</label><input id="port-${seg}" type="number" value="631"></div>
+      <div><label>公告 TTL（秒；可填 3 测到期撤下）</label><input id="ttl-${seg}" type="number" value="120"></div>
+    </div>
+    <label>TXT 字符串（每行一个）</label>
+    <textarea id="txt-${seg}" rows="4" style="width:100%;font:inherit;border:1px solid var(--line);border-radius:6px;padding:6px">${d.txt.join('\n')}</textarea>
+    <div class="btns">
+      <button onclick="sendOne('${seg}','PTR')">① 发 PTR</button>
+      <button onclick="sendOne('${seg}','SRV')">② 发 SRV</button>
+      <button onclick="sendOne('${seg}','TXT')">③ 发 TXT</button>
+      <button onclick="sendOne('${seg}','A')">④ 发 A</button>
+      <button class="primary" onclick="sendAllSeparate('${seg}')">逐条发全部（4 个 UDP 包）</button>
+      <button onclick="sendAllOnePacket('${seg}')">单包发全部</button>
+    </div>
+    <h2 style="margin-top:14px;font-size:13px">SRV 换目标（打印机迁移）</h2>
+    <div class="row">
+      <div><label>新主机名</label><input id="newhost-${seg}" value="printer2-${seg.toLowerCase()}.local"></div>
+      <div><label>新 IPv4</label><input id="newip-${seg}" value="${seg==='netA'?'10.10.1.77':'10.10.2.77'}"></div>
+    </div>
+    <div class="btns">
+      <button class="danger" onclick="changeTarget('${seg}')">1) 只发新 SRV（新 A 未到 → 实例撤下）</button>
+      <button class="primary" onclick="sendNewA('${seg}')">2) 补发新主机 A（收齐 → 恢复）</button>
+    </div>`;
+  document.getElementById('printerCards').appendChild(card);
+}
+
+function cfg(seg) {
+  return {
+    segment: seg,
+    instance: document.getElementById(`instance-${seg}`).value.trim(),
+    host: document.getElementById(`host-${seg}`).value.trim(),
+    ip: document.getElementById(`ip-${seg}`).value.trim(),
+    port: parseInt(document.getElementById(`port-${seg}`).value, 10),
+    ttl: parseInt(document.getElementById(`ttl-${seg}`).value, 10),
+    txt: document.getElementById(`txt-${seg}`).value.split('\n').map(s=>s.trim()).filter(Boolean),
+    newHost: document.getElementById(`newhost-${seg}`).value.trim(),
+    newIp: document.getElementById(`newip-${seg}`).value.trim(),
+  };
+}
+function recs(seg, rtype) {
+  const c = cfg(seg);
+  if (rtype === 'PTR') return [{rtype:'PTR', name:'_ipp._tcp.local', ttl:c.ttl, target:c.instance}];
+  if (rtype === 'SRV') return [{rtype:'SRV', name:c.instance, ttl:c.ttl, srv:{priority:0,weight:0,port:c.port,target:c.host}}];
+  if (rtype === 'TXT') return [{rtype:'TXT', name:c.instance, ttl:c.ttl, txt:c.txt}];
+  if (rtype === 'A')   return [{rtype:'A', name:c.host, ttl:c.ttl, ip:c.ip}];
+}
+async function post(url, body) {
+  const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.error || r.statusText);
+  return data;
+}
+async function sendOne(seg, rtype) {
+  try { await post('/api/announce', {segment:seg, records:recs(seg,rtype)}); toast(`${seg} 已发送 ${rtype} 公告（1 包 1 条）`); refresh(); }
+  catch(e) { toast(e.message, true); }
+}
+async function sendAllSeparate(seg) {
+  try {
+    for (const t of ['PTR','SRV','TXT','A']) await post('/api/announce', {segment:seg, records:recs(seg,t)});
+    toast(`${seg} 四条记录已分 4 个 UDP 包送达`); refresh();
+  } catch(e) { toast(e.message, true); }
+}
+async function sendAllOnePacket(seg) {
+  try {
+    const all = ['PTR','SRV','TXT','A'].flatMap(t => recs(seg,t));
+    await post('/api/announce', {segment:seg, records:all});
+    toast(`${seg} 四条记录已装入 1 个 UDP 包送达`); refresh();
+  } catch(e) { toast(e.message, true); }
+}
+async function changeTarget(seg) {
+  const c = cfg(seg);
+  try {
+    await post('/api/announce', {segment:seg, records:[
+      {rtype:'SRV', name:c.instance, ttl:c.ttl, srv:{priority:0,weight:0,port:c.port,target:c.newHost}}]});
+    toast(`${seg} SRV 已指向 ${c.newHost}，新 A 未到达前该实例不会出现在应答中`); refresh();
+  } catch(e) { toast(e.message, true); }
+}
+async function sendNewA(seg) {
+  const c = cfg(seg);
+  try {
+    await post('/api/announce', {segment:seg, records:[{rtype:'A', name:c.newHost, ttl:c.ttl, ip:c.newIp}]});
+    toast(`${seg} 新主机 A 已送达，记录链重新齐全`); refresh();
+  } catch(e) { toast(e.message, true); }
+}
+async function doReset() {
+  await post('/api/reset', {}); toast('记录库与计数器已清空'); refresh();
+}
+
+// ---------------- Query panel ----------------
+function presetQuery(name, type) { document.getElementById('qname').value = name; document.getElementById('qtype').value = type; }
+function presetQueryInstance(type) { document.getElementById('qname').value = cfg('netA').instance; document.getElementById('qtype').value = type; }
+function presetQueryHost(type) { document.getElementById('qname').value = cfg('netA').host; document.getElementById('qtype').value = type; }
+async function doQuery() {
+  const body = {qname:document.getElementById('qname').value.trim(), qtype:document.getElementById('qtype').value};
+  const box = document.getElementById('queryResult');
+  box.textContent = '查询中…';
+  try {
+    const r = await post('/api/query', body);
+    let html = `<div style="margin-bottom:6px">RCODE <b>${r.rcode}</b> · 应答记录 ${r.answer_count} 条 · 事务 ID ${r.id}</div>`;
+    if (r.answers.length) {
+      html += `<table><tr><th>NAME</th><th>TYPE</th><th>TTL</th><th>RDATA</th></tr>` +
+        r.answers.map(a => `<tr><td>${a.name}</td><td>${a.rtype}</td><td class="${a.ttl<=5?'ttl-low':''}">${a.ttl}</td><td><code>${escapeHtml(JSON.stringify(a.rdata))}</code></td></tr>`).join('') +
+        `</table><pre>${escapeHtml(r.raw_hex.match(/.{1,32}/g).join('\n'))}</pre>`;
+    }
+    box.innerHTML = html;
+  } catch(e) { box.innerHTML = `<span class="pill bad">${escapeHtml(e.message)}</span>`; }
+}
+function escapeHtml(s) { return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+// ---------------- State polling ----------------
+function rdataSummary(r) {
+  if (r.rtype === 'PTR') return r.rdata;
+  if (r.rtype === 'SRV') return `${r.rdata.target}:${r.rdata.port} (prio ${r.rdata.priority}/${r.rdata.weight})`;
+  if (r.rtype === 'TXT') return (r.rdata||[]).join(' | ');
+  if (r.rtype === 'A') return r.rdata;
+  return JSON.stringify(r.rdata);
+}
+async function refresh() {
+  try {
+    const r = await fetch('/api/state').then(x => x.json());
+    for (const seg of SEGMENTS) {
+      const b = document.getElementById(`bind-${seg}`);
+      if (b && r.listeners[seg]) b.textContent = `${r.listeners[seg].bind} · 收包 ${r.listeners[seg].packets_received} · 记录 ${r.listeners[seg].records_received} · 解析错误 ${r.listeners[seg].parse_errors}`;
+    }
+    const view = document.getElementById('stateView');
+    const parts = [];
+    for (const [seg, data] of Object.entries(r.store.segments)) {
+      let rows = [];
+      for (const p of data.ptr) rows.push(['PTR', p.service, p.ttl, '→ ' + p.instance]);
+      for (const [inst, info] of Object.entries(data.instances)) {
+        for (const t of ['srv','txt','ptr']) if (info.records[t])
+          rows.push([info.records[t].rtype, info.records[t].name, info.records[t].ttl, rdataSummary(info.records[t])]);
+      }
+      for (const [host, rec] of Object.entries(data.hosts)) rows.push(['A', host, rec.ttl, rec.rdata]);
+      const chains = Object.entries(data.instances).map(([inst, info]) =>
+        `<tr><td>${escapeHtml(inst)}</td>
+         <td><span class="pill ${info.complete?'ok':'bad'}">${info.complete?'完整可公布':'不完整已撤下'}</span></td>
+         <td>${info.min_ttl === null ? '—' : info.min_ttl}</td></tr>`).join('');
+      parts.push(`<h3 style="margin:10px 0 4px">网段 ${seg}（可发现实例：${data.ready_instances.map(escapeHtml).join(', ') || '无'}）</h3>
+        <table><tr><th>类型</th><th>NAME</th><th>剩余 TTL</th><th>RDATA</th></tr>
+        ${rows.map(x=>`<tr><td>${x[0]}</td><td>${escapeHtml(x[1])}</td><td class="${x[2]<=5?'ttl-low':''}">${x[2]}</td><td><code>${escapeHtml(x[3])}</code></td></tr>`).join('') || '<tr><td colspan="4" class="muted">无记录</td></tr>'}</table>
+        <h4 style="margin:8px 0 2px;font-size:12px;color:#57606a">实例记录链检查（链内 TTL 最小值即应答 TTL 上限）</h4>
+        <table><tr><th>实例</th><th>状态</th><th>链内最短剩余 TTL</th></tr>${chains || '<tr><td colspan="3" class="muted">无</td></tr>'}</table>`);
+    }
+    view.innerHTML = parts.join('') || '<span class="muted">记录库为空。</span>';
+  } catch(e) { /* transient poll error ignored */ }
+}
+setInterval(refresh, 2000);
+refresh();
+
+// ---------------- Toast ----------------
+let toastTimer;
+function toast(msg, isErr=false) {
+  const t = document.getElementById('toast');
+  t.textContent = msg; t.className = 'toast show' + (isErr ? ' err' : '');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.className = 'toast', 2600);
+}
+</script>
+</body>
+</html>

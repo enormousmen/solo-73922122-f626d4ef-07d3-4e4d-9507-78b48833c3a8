@@ -1,0 +1,14 @@
+services:
+  gateway:
+    build: .
+    image: ipp-dns-sd-gateway:latest
+    container_name: ipp-dns-sd-gateway
+    ports:
+      # Web control panel
+      - "8080:8080"
+      # DNS-SD query entry point (single UDP entry for both segments)
+      - "5353:5353/udp"
+      # Two UDP announcement sources, one per network segment
+      - "5354:5354/udp"
+      - "5355:5355/udp"
+    restart: unless-stopped
